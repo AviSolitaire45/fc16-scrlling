@@ -1,0 +1,206 @@
+#include <SPI.h>
+#include <ctype.h>
+
+// MAX7219 Registers
+#define REG_NOOP        0x00
+#define REG_DIGIT0      0x01
+#define REG_DECODEMODE  0x09
+#define REG_INTENSITY   0x0A
+#define REG_SCANLIMIT   0x0B
+#define REG_SHUTDOWN    0x0C
+#define REG_DISPLAYTEST 0x0F
+
+#define CS_PIN      10
+#define NUM_MODULES 4
+
+// Display buffer
+uint8_t displayBuffer[NUM_MODULES * 8][8];
+
+// ========== FONT A-Z ==========
+const uint8_t font[][5] PROGMEM = {
+  {0,0,0,0,0}, // space
+  {0x7E,0x11,0x11,0x11,0x7E}, // A
+  {0x7F,0x49,0x49,0x49,0x36}, // B
+  {0x3E,0x41,0x41,0x41,0x22}, // C
+  {0x7F,0x41,0x41,0x22,0x1C}, // D
+  {0x7F,0x49,0x49,0x49,0x41}, // E
+  {0x7F,0x09,0x09,0x09,0x01}, // F
+  {0x3E,0x41,0x49,0x49,0x7A}, // G
+  {0x7F,0x08,0x08,0x08,0x7F}, // H
+  {0x00,0x41,0x7F,0x41,0x00}, // I
+  {0x20,0x40,0x41,0x3F,0x01}, // J
+  {0x7F,0x08,0x14,0x22,0x41}, // K
+  {0x7F,0x40,0x40,0x40,0x40}, // L
+  {0x7F,0x02,0x0C,0x02,0x7F}, // M
+  {0x7F,0x04,0x08,0x10,0x7F}, // N
+  {0x3E,0x41,0x41,0x41,0x3E}, // O
+  {0x7F,0x09,0x09,0x09,0x06}, // P
+  {0x3E,0x41,0x51,0x21,0x5E}, // Q
+  {0x7F,0x09,0x19,0x29,0x46}, // R
+  {0x46,0x49,0x49,0x49,0x31}, // S
+  {0x01,0x01,0x7F,0x01,0x01}, // T
+  {0x3F,0x40,0x40,0x40,0x3F}, // U
+  {0x1F,0x20,0x40,0x20,0x1F}, // V
+  {0x7F,0x20,0x18,0x20,0x7F}, // W
+  {0x63,0x14,0x08,0x14,0x63}, // X
+  {0x07,0x08,0x70,0x08,0x07}, // Y
+  {0x61,0x51,0x49,0x45,0x43}  // Z
+};
+
+// ========== NUMBER FONT ==========
+const uint8_t numFont[10][5] PROGMEM = {
+  {0x3E,0x51,0x49,0x45,0x3E},
+  {0x00,0x42,0x7F,0x40,0x00},
+  {0x42,0x61,0x51,0x49,0x46},
+  {0x21,0x41,0x45,0x4B,0x31},
+  {0x18,0x14,0x12,0x7F,0x10},
+  {0x27,0x45,0x45,0x45,0x39},
+  {0x3C,0x4A,0x49,0x49,0x30},
+  {0x01,0x71,0x09,0x05,0x03},
+  {0x36,0x49,0x49,0x49,0x36},
+  {0x06,0x49,0x49,0x49,0x3E}
+};
+
+// ================= LOW LEVEL =================
+
+void sendToAll(uint8_t cmd, uint8_t data) {
+  digitalWrite(CS_PIN, LOW);
+  for (int i = 0; i < NUM_MODULES; i++) {
+    SPI.transfer(cmd);
+    SPI.transfer(data);
+  }
+  digitalWrite(CS_PIN, HIGH);
+}
+
+void initDisplay() {
+  pinMode(CS_PIN, OUTPUT);
+  SPI.begin();
+
+  sendToAll(REG_SHUTDOWN, 0x01);
+  sendToAll(REG_DECODEMODE, 0x00);
+  sendToAll(REG_SCANLIMIT, 0x07);
+  sendToAll(REG_INTENSITY, 0x08);
+  sendToAll(REG_DISPLAYTEST, 0x00);
+
+  for (int i = 0; i < 8; i++) {
+    sendToAll(REG_DIGIT0 + i, 0x00);
+  }
+}
+
+// ================= BUFFER =================
+
+void clearDisplay() {
+  for (int c = 0; c < NUM_MODULES * 8; c++)
+    for (int r = 0; r < 8; r++)
+      displayBuffer[c][r] = 0;
+}
+
+void setColumn(int col, uint8_t val) {
+  if (col < 0 || col >= NUM_MODULES * 8) return;
+
+  for (int row = 0; row < 8; row++) {
+    displayBuffer[col][row] = (val >> (7 - row)) & 1;
+  }
+}
+
+// ================= UPDATE =================
+
+void updateDisplay() {
+  for (int row = 0; row < 8; row++) {
+
+    digitalWrite(CS_PIN, LOW);
+
+    for (int module = NUM_MODULES - 1; module >= 0; module--) {
+
+      uint8_t rowData = 0;
+
+      for (int col = 0; col < 8; col++) {
+        int globalCol = module * 8 + col;
+
+        if (displayBuffer[globalCol][row]) {
+          rowData |= (1 << col);
+        }
+      }
+
+      SPI.transfer(REG_DIGIT0 + row);
+      SPI.transfer(rowData);
+    }
+
+    digitalWrite(CS_PIN, HIGH);
+  }
+}
+
+// ================= TEXT =================
+
+void drawChar(int pos, char c) {
+  c = toupper(c);
+
+  int index;
+
+  if (c == ' ') index = 0;
+  else if (c >= 'A' && c <= 'Z') index = c - 'A' + 1;
+  else index = 0;
+
+  for (int i = 0; i < 5; i++) {
+    uint8_t colData = pgm_read_byte(&font[index][i]);
+    setColumn(pos + i, colData);
+  }
+}
+
+void drawNumber(int pos, int num) {
+  if (num < 0 || num > 9) return;
+
+  for (int i = 0; i < 5; i++) {
+    uint8_t colData = pgm_read_byte(&numFont[num][i]);
+    setColumn(pos + i, colData);
+  }
+}
+
+void drawText(int pos, const char* text) {
+  int cursor = pos;
+
+  for (int i = 0; text[i]; i++) {
+    drawChar(cursor, text[i]);
+    cursor += 6;
+  }
+}
+
+// ================= SCROLL =================
+
+void scrollText(const char* text, int speedDelay) {
+  int width = strlen(text) * 6;
+
+  for (int pos = NUM_MODULES * 8; pos >= -width; pos--) {
+    clearDisplay();
+    drawText(pos, text);
+    updateDisplay();
+    delay(speedDelay);
+  }
+}
+
+// ================= MODULE TEST =================
+
+void showAllModuleNumbers() {
+  clearDisplay();
+
+  for (int m = 0; m < NUM_MODULES; m++) {
+    drawNumber(m * 8 + 1, m);
+  }
+
+  updateDisplay();
+  delay(3000);
+}
+
+// ================= MAIN =================
+
+void setup() {
+  initDisplay();
+
+  // Show module numbers once
+  showAllModuleNumbers();
+}
+
+void loop() {
+  scrollText("HELLO WORLD JOKE    ", 50);
+  scrollText("FC16 WORKING    ", 50);
+}
